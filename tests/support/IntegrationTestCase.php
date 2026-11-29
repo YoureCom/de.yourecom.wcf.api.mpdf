@@ -76,7 +76,7 @@ abstract class IntegrationTestCase extends TestCase
     /**
      * Runs a PSR-15 request handler (action, form dialog) like a browser request.
      *
-     * @param array<string, string> $query
+     * @param array<string, mixed> $query
      * @param array<string, mixed>|null $body
      */
     protected static function handle(

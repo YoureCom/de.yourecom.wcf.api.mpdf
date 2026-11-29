@@ -15,6 +15,8 @@
  *  - a `'message-id'` of a notification event (`files/lib/system/user/notification/event/`) contains the notification ID
  *    (or a comment or response ID), or is left out (the core then makes a unique one); a second mail with the same
  *    Message-ID is dropped silently by Gmail and others (IUserNotificationEvent::getEmailMessage(): it MUST never repeat)
+ *  - install scripts (`files/acp/install_*.php`) use neither `RegistryHandler` nor `getPackageByIdentifier()`: both resolve
+ *    the package through the package cache, which does not contain it yet on a fresh installation (Clan #1459, Pulse 6.2.16)
  *
  * Methods (`#[\Override]` or a docblock) and strict comparisons are checked by PHPStan (phpstan.standard.neon).
  *
@@ -61,6 +63,14 @@ foreach (files(['files', 'files_wcf'], ['.php']) as $relative => $path) {
     if (\str_starts_with($relative, 'files/lib/system/user/notification/event/')) {
         foreach (messageIdsWithoutUniquePart($source) as [$line, $value]) {
             $errors[] = "{$relative}:{$line}: 'message-id' => {$value} repeats for a second mail about the same object, append \$this->getNotification()->notificationID (or leave it out)";
+        }
+    }
+
+    if (\preg_match('~^files(?:_wcf)?/acp/install_[^/]+\.php$~', $relative)) {
+        foreach (\preg_split('~\R~', $source) ?: [] as $number => $line) {
+            if (\preg_match('~RegistryHandler|getPackageByIdentifier\(~', $line) && !\preg_match('~^\s*(?://|\*|/\*)~', $line)) {
+                $errors[] = \sprintf('%s:%d: the install script asks the package cache for a package, which does not know it yet on a fresh installation ("Unknown package identifier"); read the packageID from wcf1_package by the package name', $relative, $number + 1);
+            }
         }
     }
 
