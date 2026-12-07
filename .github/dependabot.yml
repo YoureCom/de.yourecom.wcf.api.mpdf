@@ -12,15 +12,3 @@ updates:
       actions:
         patterns:
           - "*"
-
-  - package-ecosystem: npm
-    directory: /
-    schedule:
-      interval: monthly
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
-    groups:
-      dev-tools:
-        patterns:
-          - "*"
