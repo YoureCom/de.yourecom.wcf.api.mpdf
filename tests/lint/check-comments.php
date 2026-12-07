@@ -104,6 +104,49 @@ $skipAttribute = static function (array $tokens, int $index, int $direction) use
     return $i;
 };
 
+/** Returns true if the "static" at this index starts a statement and no declaration. */
+$staticStatement = static function (array $tokens, int $index): bool {
+    $text = static fn (int $i): string => \is_array($tokens[$i] ?? null) ? $tokens[$i][1] : (string)($tokens[$i] ?? '');
+    $skip = static function (int $i) use ($tokens): int {
+        do {
+            $i++;
+        } while (\is_array($tokens[$i] ?? null) && $tokens[$i][0] === \T_WHITESPACE);
+
+        return $i;
+    };
+    $k = $skip($index);
+    $after = \is_array($tokens[$k] ?? null) ? $tokens[$k][0] : null;
+    if ($after === \T_DOUBLE_COLON || $after === \T_FN) {
+        return true;
+    }
+    if ($after === \T_FUNCTION) {
+        $k = $skip($k);
+
+        return $text($text($k) === '&' ? $skip($k) : $k) === '(';
+    }
+    if ($after !== \T_VARIABLE) {
+        return false;
+    }
+    $braces = [];
+    $function = false;
+    for ($i = 0; $i < $index; $i++) {
+        $current = $text($i);
+        if (\is_array($tokens[$i]) && $tokens[$i][0] === \T_FUNCTION) {
+            $function = true;
+        } elseif ($current === '{' || $current === '${') {
+            $braces[] = $function;
+            $function = false;
+        } elseif ($current === '}') {
+            \array_pop($braces);
+            $function = false;
+        } elseif ($current === ';') {
+            $function = false;
+        }
+    }
+
+    return \in_array(true, $braces, true);
+};
+
 foreach (files(['files', 'files_wcf'], ['.php']) as $relative => $path) {
     $tokens = \token_get_all((string)\file_get_contents($path));
     $count = \count($tokens);
@@ -133,6 +176,9 @@ foreach (files(['files', 'files_wcf'], ['.php']) as $relative => $path) {
         }
         $next = $tokens[$j] ?? null;
         $onDeclaration = \is_array($next) && \in_array($next[0], $declarationTokens, true);
+        if ($onDeclaration && $next[0] === \T_STATIC) {
+            $onDeclaration = !$staticStatement($tokens, $j);
+        }
 
         if (!$onDeclaration) {
             $report($relative, 'stray-comment', "Zeile {$line}: Kommentar nicht direkt über Klasse/Funktion/Property, entfernen");
@@ -209,7 +255,7 @@ foreach (files(['files', 'files_wcf'], ['.php']) as $relative => $path) {
         // with #[\Override] the PHPStan rule yourecom.method.inheritDoc forbids the @inheritDoc docblock
         if (\str_starts_with($name, '__') && !$hasOverride) {
             if (!$onlyInheritDoc) {
-                $report($relative, 'magic-method-inheritdoc', "Zeile {$line}: {$name}() braucht nur /** @inheritDoc */ (kein Text)");
+                $report($relative, 'magic-method-inheritdoc', "Zeile {$line}: {$name}() braucht /** @inheritDoc */ ohne eigenen Text (@-Tags nach einer Leerzeile)");
             }
             continue;
         }
