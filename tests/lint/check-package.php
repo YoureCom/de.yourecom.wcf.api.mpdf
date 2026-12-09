@@ -16,6 +16,8 @@
  *    lib/bootstrap/<package>.php (RebuildBootstrapper), on a case-sensitive file system a different casing is never loaded
  *  - fileDelete runs before the files of an update when it deletes an old casing of the bootstrap file: on a
  *    case-insensitive file system the extracted file keeps the old name and would be deleted afterwards
+ *  - name, description, version, URL and author fit their columns in wcf1_package (255 characters, the identifier 191),
+ *    every language variant alike: a longer one stops the install (SQLSTATE 22001)
  *  - constants.php matches option.xml (written by apply.php; `--fix` writes it here)
  *  - Beta rule: no installable file changed since the commit that set the current <version>, unless the version is raised
  *    in the pending change
@@ -66,6 +68,8 @@ if (!isset($required['com.woltlab.wcf'])) {
 } else {
     $errors[] = "package.xml: com.woltlab.wcf has no minversion";
 }
+
+$errors = [...$errors, ...columnLengthErrors($package)];
 
 $fromVersions = [];
 foreach ($updates as $update) {
@@ -153,6 +157,41 @@ if ($current === null || constantDefinitions($current) !== constantDefinitions($
 }
 
 finish($errors, \count($required) . ' required packages');
+
+/**
+ * Names the package information that does not fit its column in wcf1_package: the install stops with "Data too long for
+ * column" (SQLSTATE 22001) once the package row is written. The core stores the name and description in the language of the
+ * installing admin, so every language variant counts; MySQL counts characters, not bytes (sc-kantine.de, 08.12.2026, webops).
+ *
+ * @return list<string>
+ */
+function columnLengthErrors(\DOMXPath $package): array
+{
+    $limits = [
+        '/w:package/@name' => ['package', 191],
+        '//w:packageinformation/w:packagename' => ['packageName', 255],
+        '//w:packageinformation/w:packagedescription' => ['packageDescription', 255],
+        '//w:packageinformation/w:version' => ['packageVersion', 255],
+        '//w:packageinformation/w:packageurl' => ['packageURL', 255],
+        '//w:authorinformation/w:author' => ['author', 255],
+        '//w:authorinformation/w:authorurl' => ['authorURL', 255],
+    ];
+    $errors = [];
+    foreach ($limits as $query => [$column, $limit]) {
+        foreach ($package->query($query) ?: [] as $node) {
+            $length = \mb_strlen(\trim($node->textContent), 'UTF-8');
+            if ($length <= $limit) {
+                continue;
+            }
+            $label = $node instanceof \DOMAttr ? 'the package name' : "<{$node->nodeName}>";
+            $language = $node instanceof \DOMElement && $node->getAttribute('languagecode') !== '' ? " ({$node->getAttribute('languagecode')})" : '';
+            $errors[] = "package.xml: {$label}{$language} has {$length} characters, wcf1_package.{$column} holds {$limit}:"
+                . ' the install fails with "Data too long for column", shorten it';
+        }
+    }
+
+    return $errors;
+}
 
 /**
  * Names the installable files changed since the commit that set the current <version>, or null. Outside a git repository, in

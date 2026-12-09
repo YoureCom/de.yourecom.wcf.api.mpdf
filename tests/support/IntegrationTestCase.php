@@ -15,6 +15,9 @@ use wcf\system\WCF;
  * Managed by _dev/standard (apply.php), do not edit here.
  *
  * Every test runs in a transaction that is rolled back and acts as the administrator (userID 1) by default.
+ *
+ * Loading this file ends the run unless it holds the lock of the dev system (requireDevsystemLock(), the bootstrap loads it
+ * before it writes anything).
  */
 abstract class IntegrationTestCase extends TestCase
 {
@@ -153,4 +156,33 @@ abstract class IntegrationTestCase extends TestCase
     {
         WCF::getDB()->prepare($sql)->execute($parameters);
     }
+
+    /**
+     * Ends the run unless it holds the lock of the dev system: the token of _dev/devsystem-lock.sh in DEVSYSTEM_TOKEN equals
+     * the one in the lock folder (DEVSYSTEM_LOCK_DIR). check.sh holds it; a run started by hand next to it broke both
+     * (bytecity: 46 deadlocks, 40 instead of 8 minutes, 9.12.2026). CI has no dev system to share.
+     */
+    public static function requireDevsystemLock(): void
+    {
+        $ci = \getenv('CI');
+        if (\is_string($ci) && $ci !== '') {
+            return;
+        }
+        $token = (string)\getenv('DEVSYSTEM_TOKEN');
+        $tokenFile = (string)\getenv('DEVSYSTEM_LOCK_DIR') . '/token';
+        $held = \is_file($tokenFile) ? \trim((string)\file_get_contents($tokenFile)) : '';
+        if ($token !== '' && $token === $held) {
+            return;
+        }
+        \fwrite(
+            \STDERR,
+            "The integration tests need the lock of the dev system: they run in check.sh, a single run with\n"
+            . "  bash ../_dev/devsystem-run.sh ../_dev/tools/vendor/bin/phpunit -c phpunit.integration.xml [--filter ...]\n"
+            . "(it waits while a check or a deploy holds the dev system).\n"
+        );
+
+        exit(1);
+    }
 }
+
+IntegrationTestCase::requireDevsystemLock();
