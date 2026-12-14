@@ -52,6 +52,14 @@
  *                   into internals of the core or other plugins (WoltLab review 12/2026). Reading the short name of a
  *                   class (ReflectionClass::getShortName()) stays allowed. Not covered: Closure::call(), a
  *                   ReflectionClass handed over between variables
+ *  - form-check-after-save: a form (class extending …Form) throws PermissionDeniedException/IllegalLinkException in
+ *                   readData() after parent::readData(): AbstractForm::readData() has already submitted and saved the
+ *                   form by then (Shop licence form 12/2026). Check access in readParameters()
+ *  - form-hidden-id: a form reads an ID from the request under two names (`id` and `productID`) and keeps one of them
+ *                   as HiddenFormField without overwriting it with the checked value (`['productID'] = …`,
+ *                   `'productID' => $this->…` or getNodeById('productID') in readFormParameters()): a request with `?id=` of an allowed object and a changed hidden field
+ *                   saves to another object. `$this->additionalFields[…]` does not count, the form data overwrites it
+ *                   (AbstractFormBuilderForm::save()). Not covered: the check and the hidden field in different classes
  *
  * Rules that need the types of PHPStan are PHPStan rules (tests/phpstan): getPermission() compared with true/false
  * (yourecom.permissionStrict), legacy actions that change data without the token (yourecom.secureAction), endpoints that
@@ -146,6 +154,50 @@ foreach (files(['files', 'files_wcf'], ['.php']) as $relative => $path) {
     }
     if ($reflection !== []) {
         $report($relative, 'reflection', 'reaches into other classes with ' . \implode(', ', \array_unique($reflection)) . ', use their public API, an event or the permissions of the core (ask before building around the core)');
+    }
+
+    // AbstractForm::readData() submits and saves the form, a check after parent::readData() comes too late
+    if (\preg_match('~\bextends\s+\\\\?(?:\w+\\\\)*\w*Form\b~', $code)) {
+        $readData = methodBody($code, 'readData');
+        $parentCall = $readData === null ? false : \stripos($readData, 'parent::readData(');
+        if (
+            $readData !== null && $parentCall !== false
+            && \preg_match('~\bthrow\s+new\s+\\\\?(?:\w+\\\\)*(PermissionDeniedException|IllegalLinkException)\b~', \substr($readData, $parentCall), $match)
+        ) {
+            $report($relative, 'form-check-after-save', "readData() throws {$match[1]} after parent::readData(), which already saved the form; check access in readParameters()");
+        }
+
+        // the ID that readParameters() checked must be the one that is saved, a hidden field can be changed by the client
+        $sourcesByProperty = [];
+        \preg_match_all('~\$this->(\w+)\s*=(?!=)([^;]*)~', $code, $assignments, \PREG_SET_ORDER);
+        foreach ($assignments as [, $property, $value]) {
+            \preg_match_all('~\$_(?:REQUEST|GET|POST)\[\s*[\x22\x27](\w+)[\x22\x27]\s*\]~', $value, $requestKeys);
+            foreach ($requestKeys[1] as $key) {
+                if (isIdName($key)) {
+                    $sourcesByProperty[$property][$key] = $key;
+                }
+            }
+        }
+        $readFormParameters = methodBody($code, 'readFormParameters') ?? '';
+        \preg_match_all('~\bHiddenFormField::create\(\s*[\x22\x27](\w+)[\x22\x27]~', $code, $hiddenFields);
+        foreach (\array_unique($hiddenFields[1]) as $hidden) {
+            $otherSources = [];
+            foreach ($sourcesByProperty as $sources) {
+                if (isset($sources[$hidden])) {
+                    \array_push($otherSources, ...\array_values(\array_diff($sources, [$hidden])));
+                }
+            }
+            $otherSources = \array_unique($otherSources);
+            $quoted = '[\x22\x27]' . \preg_quote($hidden, '~') . '[\x22\x27]';
+            if (
+                isIdName($hidden)
+                && $otherSources !== []
+                && !\preg_match('~(?<!additionalFields)\[\s*' . $quoted . '\s*\]\s*=(?![=>])|' . $quoted . '\s*=>\s*\$this->~', $code)
+                && !\preg_match('~getNodeById\(\s*' . $quoted . '\s*\)~', $readFormParameters)
+            ) {
+                $report($relative, 'form-hidden-id', "hidden field {$hidden} is saved, but the form also reads " . \implode(', ', $otherSources) . " from the request: set ['data']['{$hidden}'] to the checked ID in a data processor or drop the hidden field");
+            }
+        }
     }
 
     // an RPC request is never an ACP request: validateAction() rejects every name in $requireACP there
@@ -377,4 +429,34 @@ function withoutComments(string $source): string
     }
 
     return $code;
+}
+
+/**
+ * Returns the body of the method with the given name (without the outer braces) or null if the code has none.
+ */
+function methodBody(string $code, string $method): ?string
+{
+    if (!\preg_match('~\bfunction\s+' . \preg_quote($method, '~') . '\s*\([^)]*\)[^{;]*\{~i', $code, $match, \PREG_OFFSET_CAPTURE)) {
+        return null;
+    }
+    $start = $match[0][1] + \strlen($match[0][0]);
+    $depth = 1;
+    $length = \strlen($code);
+    for ($i = $start; $i < $length; $i++) {
+        if ($code[$i] === '{') {
+            $depth++;
+        } elseif ($code[$i] === '}' && --$depth === 0) {
+            return \substr($code, $start, $i - $start);
+        }
+    }
+
+    return \substr($code, $start);
+}
+
+/**
+ * Tells whether a request parameter or field name holds an object ID (`id`, `productID`).
+ */
+function isIdName(string $name): bool
+{
+    return $name === 'id' || \str_ends_with($name, 'ID');
 }
