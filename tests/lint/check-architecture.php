@@ -46,6 +46,12 @@
  *                   (`$this->sql`, `$data['sql']`). Checked in files/, files_wcf/ and tests/ (Marcel 22.10.2026). An
  *                   argument that is visibly an array (`[…]`, `array(…)`, `array_*(…)`) is no SQL, it is the prepare()
  *                   of another interface such as IViewableLikeProvider::prepare(array $likes)
+ *  - reflection:    no ReflectionProperty/ReflectionMethod/ReflectionObject/ReflectionClassConstant, no ReflectionClass
+ *                   (directly or through a variable) that reads members or creates objects without constructor, no
+ *                   setAccessible(), no Closure::bind()/bindTo() in files/ and files_wcf/, comments aside: they reach
+ *                   into internals of the core or other plugins (WoltLab review 12/2026). Reading the short name of a
+ *                   class (ReflectionClass::getShortName()) stays allowed. Not covered: Closure::call(), a
+ *                   ReflectionClass handed over between variables
  *
  * Rules that need the types of PHPStan are PHPStan rules (tests/phpstan): getPermission() compared with true/false
  * (yourecom.permissionStrict), legacy actions that change data without the token (yourecom.secureAction), endpoints that
@@ -115,6 +121,33 @@ foreach (files(['files', 'files_wcf'], ['.php']) as $relative => $path) {
     ) {
         $report($relative, 'open-redirect', 'redirect to a request value without ApplicationHandler::isInternalURL()');
     }
+    // reaching into private or protected members of other classes breaks silently with every update of the core
+    $code = withoutComments($source);
+    $reflection = [];
+    if (\preg_match_all('~\bnew\s+\\\\?(ReflectionProperty|ReflectionMethod|ReflectionObject|ReflectionClassConstant)\s*\(~i', $code, $reflectionMatches)) {
+        \array_push($reflection, ...$reflectionMatches[1]);
+    }
+    $memberAccess = 'newInstanceWithoutConstructor|getProperty|getProperties|getMethod|getMethods|getStaticPropertyValue|setStaticPropertyValue|getReflectionConstant|getReflectionConstants';
+    if (\preg_match_all('~\(\s*new\s+\\\\?ReflectionClass\s*\((?:[^()]|\([^()]*\))*\)\s*\)\s*->\s*(' . $memberAccess . ')\s*\(~i', $code, $reflectionMatches)) {
+        \array_push($reflection, ...\array_map(static fn (string $method): string => "ReflectionClass::{$method}()", $reflectionMatches[1]));
+    }
+    if (\preg_match_all('~(\$\w+)\s*=\s*new\s+\\\\?ReflectionClass\b~i', $code, $reflectionVariables)) {
+        foreach (\array_unique($reflectionVariables[1]) as $variable) {
+            if (\preg_match_all('~' . \preg_quote($variable, '~') . '\s*->\s*(' . $memberAccess . ')\s*\(~i', $code, $reflectionMatches)) {
+                \array_push($reflection, ...\array_map(static fn (string $method): string => "ReflectionClass::{$method}()", $reflectionMatches[1]));
+            }
+        }
+    }
+    if (\preg_match('~->\s*setAccessible\s*\(~i', $code)) {
+        $reflection[] = 'setAccessible()';
+    }
+    if (\preg_match('~\bClosure::bind\s*\(|->\s*bindTo\s*\(~i', $code)) {
+        $reflection[] = 'Closure::bind()/bindTo()';
+    }
+    if ($reflection !== []) {
+        $report($relative, 'reflection', 'reaches into other classes with ' . \implode(', ', \array_unique($reflection)) . ', use their public API, an event or the permissions of the core (ask before building around the core)');
+    }
+
     // an RPC request is never an ACP request: validateAction() rejects every name in $requireACP there
     if (\str_contains($relative, '/system/endpoint/') && \preg_match('~->validateAction\(\)~', $source)) {
         $report($relative, 'endpoint-validate-action', 'RPC endpoint calls validateAction(), call the check directly (e.g. validateDelete()) or check in the endpoint/command');
@@ -329,3 +362,19 @@ foreach ($known as $file => $rules) {
 }
 
 finish($errors, \count($findings) === 0 ? 'no legacy patterns' : \count($known) . ' known');
+
+/**
+ * Returns the PHP source without comments and docblocks, so that a rule does not fire on code that is only mentioned.
+ */
+function withoutComments(string $source): string
+{
+    $code = '';
+    foreach (\token_get_all($source) as $token) {
+        if (\is_array($token) && \in_array($token[0], [\T_COMMENT, \T_DOC_COMMENT], true)) {
+            continue;
+        }
+        $code .= \is_array($token) ? $token[1] : $token;
+    }
+
+    return $code;
+}
