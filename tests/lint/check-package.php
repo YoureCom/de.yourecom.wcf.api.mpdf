@@ -77,6 +77,13 @@ foreach ($updates as $update) {
         $fromVersions[] = $update->getAttribute('fromversion');
     }
 }
+// WoltLab refuses a fromversion that is not a full version (6.2.0, 6.2.0 Beta 1) or a version whose last position is the
+// only placeholder (6.2.*): "6.*" made the store reject shop.woltlab (Fehler: "maximal ein Asterisk als Platzhalter der letzten Stelle")
+foreach ($fromVersions as $fromVersion) {
+    if (!\preg_match('~^\d+\.\d+\.(\*|\d+( (alpha|beta|dev|rc|pl) (\d+( \*)?|\*)| \*)?)$~i', $fromVersion)) {
+        $errors[] = "package.xml: fromversion=\"{$fromVersion}\" is not accepted by WoltLab, use a version with three positions and at most one * as the last position, e.g. \"6.2.*\"";
+    }
+}
 if ($package->query('//w:instructions[@type="update"]/w:instruction')?->length === 0) {
     // the series of the latest release, the customers on it need the block; without a release the current one
     $releases = releases() ?? [];
