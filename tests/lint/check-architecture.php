@@ -36,7 +36,9 @@
  *  - link-application: `{link controller='X'}` in templates/ of an application without `application=` for a controller
  *                   (Page/Form/Action) of the plugin itself, it resolves against wcf
  *  - sql-concat:    `->query()`/`->prepare()`/`->prepareStatement()`/`->prepareUnmanaged()` with a string built by
- *                   concatenation (literal `.` $var or a variable that was built with `.=`) instead of a literal SQL
+ *                   concatenation (literal `.` $var or a variable that was built with `.=`; calls, casts, constants and
+ *                   bracketed parts, `?` placeholder lists, `$this->databasePrefix`,
+ *                   `$this->tableName` and `->sqlConditionJoins` are not reported) instead of a literal SQL
  *                   string with `?` placeholders bound through execute(). Same risk as classic SQL injection regardless
  *                   of where the value comes from (Marcel 21.10.2026, Sitzung). Use `prepare()`: prepareStatement() is
  *                   deprecated in 6.2 and, like prepareUnmanaged(), does not resolve `app1_` table names. `query()` on a
@@ -45,7 +47,8 @@
  *                   the SQL is assigned to `$sql` before, never written into the call or passed as another expression
  *                   (`$this->sql`, `$data['sql']`). Checked in files/, files_wcf/ and tests/ (Marcel 22.10.2026). An
  *                   argument that is visibly an array (`[…]`, `array(…)`, `array_*(…)`) is no SQL, it is the prepare()
- *                   of another interface such as IViewableLikeProvider::prepare(array $likes)
+ *                   of another interface such as IViewableLikeProvider::prepare(array $likes). Only calls on the database
+ *                   (`getDB()`, `$db`, `->database`, `$pdo`) or with an SQL literal count
  *  - reflection:    no ReflectionProperty/ReflectionMethod/ReflectionObject/ReflectionClassConstant, no ReflectionClass
  *                   (directly or through a variable) that reads members or creates objects without constructor, no
  *                   setAccessible(), no Closure::bind()/bindTo() in files/ and files_wcf/, comments aside: they reach
@@ -86,6 +89,267 @@ const LEGACY_AJAX = [
     '~\bWCF\.Action\.\w+~' => 'WCF.Action',
     '~ajax-proxy~' => 'ajax-proxy',
 ];
+
+/**
+ * Returns the tokens from $start up to the end of the expression: a `,`, `;` or closing bracket outside of all brackets.
+ *
+ * @param list<mixed> $tokens tokens without whitespace and comments
+ * @return list<mixed>
+ */
+function expressionTokens(array $tokens, int $start): array
+{
+    $depth = 0;
+    $expression = [];
+    for ($i = $start, $count = \count($tokens); $i < $count; $i++) {
+        $text = \is_array($tokens[$i]) ? $tokens[$i][1] : $tokens[$i];
+        if (\in_array($text, ['(', '[', '{', '${'], true)) {
+            $depth++;
+        } elseif (\in_array($text, [')', ']', '}'], true)) {
+            if ($depth === 0) {
+                break;
+            }
+            $depth--;
+        } elseif ($depth === 0 && ($text === ',' || $text === ';')) {
+            break;
+        }
+        $expression[] = $tokens[$i];
+    }
+
+    return $expression;
+}
+
+/** operands that are SQL by their purpose: table names can't be bound as `?`, the join fragments belong to the list of the core */
+const SQL_OPERANDS = '~^(?:\$this->(?:databasePrefix|tableName)|\$\w+(?:->\w+)?->sqlConditionJoins)$~';
+
+/**
+ * Tells what an expression assigned to a variable holds: a `?` placeholder list in one of the fixed forms ('list'), only a
+ * literal of brackets, commas and `?` such as the initial '' ('literal') or anything else ('other').
+ *
+ * @param list<mixed> $expression tokens without whitespace and comments
+ */
+function placeholderKind(array $expression): string
+{
+    // string literals become Q (brackets, commas and `?` with at least one `?`), E (the same without `?`) or S (other)
+    $code = '';
+    foreach ($expression as $token) {
+        if (\is_array($token) && $token[0] === \T_CONSTANT_ENCAPSED_STRING) {
+            $content = \substr($token[1], 1, -1);
+            $code .= \preg_match('~^[()?, ]*$~', $content) !== 1 ? 'S' : (\str_contains($content, '?') ? 'Q' : 'E');
+        } else {
+            $code .= \is_array($token) ? $token[1] : $token;
+        }
+    }
+    if ($code === 'Q' || $code === 'E') {
+        return 'literal';
+    }
+    // one argument without a comma outside of its brackets; the counts of str_repeat() and array_fill() are integers
+    $define = '(?(DEFINE)(?<b>\((?:[^()]|(?&b))*\))(?<a>(?:[^(),]|(?&b))+)'
+        . '(?<repeat>\x5C?str_repeat\(Q,(?&a)\)(?:\.Q)?)'
+        . '(?<fill>\x5C?implode\([QE],\x5C?array_fill\((?&a),(?&a),Q\)\))'
+        . '(?<core>(?&repeat)|(?&fill)))';
+    $form = '(?:(?&core)|\x5C?(?:rtrim|trim)\((?&core)(?:,[QE])?\)|\x5C?substr\((?&core)(?:,-?\d+)+\))';
+
+    return \preg_match('~' . $define . '^' . $form . '$~', $code) === 1 ? 'list' : 'other';
+}
+
+/**
+ * Returns the variables that only ever hold `?` placeholder lists. Every occurrence of such a variable in the file is either
+ * an assignment of a list (or of a literal like '') or a read in a string; anything that could write another value
+ * (`.=`, `??=`, `[]`, foreach, destructuring, references, parameters, arguments) takes the status away.
+ *
+ * @param list<mixed> $tokens tokens without whitespace and comments
+ * @return list<string>
+ */
+function placeholderLists(array $tokens): array
+{
+    $lists = [];
+    $others = [];
+    foreach ($tokens as $i => $token) {
+        if (!\is_array($token) || $token[0] !== \T_VARIABLE) {
+            continue;
+        }
+        $name = $token[1];
+        $previous = $tokens[$i - 1] ?? null;
+        $next = $tokens[$i + 1] ?? null;
+        $previousText = \is_array($previous) ? $previous[1] : $previous;
+        $previousId = \is_array($previous) ? $previous[0] : null;
+        if ($next === '=' && !\in_array($previousText, ['&', '::'], true)) {
+            $expression = expressionTokens($tokens, $i + 2);
+            // the default of a parameter ends with `,` or `)`: the caller can pass anything, so it is no assignment
+            $kind = ($tokens[$i + 2 + \count($expression)] ?? null) === ';' ? placeholderKind($expression) : 'other';
+            if ($kind === 'list') {
+                $lists[$name] = true;
+            } elseif ($kind === 'other') {
+                $others[$name] = true;
+            }
+            continue;
+        }
+        $read = (\in_array($next, ['.', ';', ')', '"', '}', ':'], true) || (\is_array($next) && $next[0] === \T_ENCAPSED_AND_WHITESPACE))
+            && ($previousText === '.' || $previousText === '"' || $previousText === '?'
+                || \in_array($previousId, [\T_ENCAPSED_AND_WHITESPACE, \T_CURLY_OPEN], true));
+        // "IN (" . $list . ")" also starts an expression: $list . ')'
+        if (!$read && !($next === '.' && \in_array($previousText, ['=', '(', ',', 'return'], true))) {
+            $others[$name] = true;
+        }
+    }
+
+    return \array_keys(\array_diff_key($lists, $others));
+}
+
+/**
+ * Tells whether an expression joins a variable into a string. Only the operands of a concatenation outside of all brackets
+ * count, and only those that start with a variable and do not end with `)`: calls, casts, constants and bracketed
+ * expressions (placeholder lists, LIMIT numbers) are mostly harmless, condition builders are the WoltLab way.
+ *
+ * @param list<mixed> $expression
+ * @param list<string> $builders variables that hold a condition builder
+ * @param list<string> $lists variables that only hold `?` placeholder lists, properties of the same name don't count
+ */
+function joinsValue(array $expression, array $builders, array $lists = []): bool
+{
+    $operands = [[]];
+    // operands that have a `.` next to them: in `$x ? 'a' . 'b' : 'c'` the condition is not joined into the string
+    $joined = [];
+    $depth = 0;
+    foreach ($expression as $token) {
+        $text = \is_array($token) ? $token[1] : $token;
+        if (\in_array($text, ['(', '[', '{', '${'], true)) {
+            $depth++;
+        } elseif (\in_array($text, [')', ']', '}'], true)) {
+            $depth--;
+        } elseif ($depth === 0 && \in_array($text, ['.', '?', ':', '??'], true)) {
+            if ($text === '.') {
+                $joined[\count($operands) - 1] = true;
+                $joined[\count($operands)] = true;
+            }
+            $operands[] = [];
+            continue;
+        }
+        $operands[\count($operands) - 1][] = $token;
+    }
+    foreach (\array_keys($joined) as $index) {
+        $operand = $operands[$index];
+        $first = $operand[0] ?? null;
+        if (!\is_array($first) || $first[0] !== \T_VARIABLE || $operand[\count($operand) - 1] === ')') {
+            continue;
+        }
+        $name = $first[1];
+        // $this->conditions, a property typed as condition builder
+        if ($name === '$this' && \count($operand) === 3 && \is_array($operand[2])) {
+            $name = '$' . $operand[2][1];
+        }
+        $code = \implode('', \array_map(static fn ($part): string => \is_array($part) ? $part[1] : $part, $operand));
+        if (
+            !\in_array($name, $builders, true)
+            && !(\count($operand) === 1 && \in_array($name, $lists, true))
+            && \preg_match(SQL_OPERANDS, $code) !== 1
+        ) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Returns the messages of the sql-concat rule for one PHP file.
+ *
+ * @return list<string>
+ */
+function sqlConcatenations(string $source): array
+{
+    $tokens = \array_values(\array_filter(
+        \token_get_all($source),
+        static fn ($token): bool => !\is_array($token) || !\in_array($token[0], [\T_WHITESPACE, \T_COMMENT, \T_DOC_COMMENT], true)
+    ));
+    \preg_match_all('~\bConditionBuilder\s+(\$\w+)|\b\w*ConditionBuilder\s+(\$\w+)|(\$\w+)\s*=\s*new\s+[\w\\\\]*ConditionBuilder\b~', $source, $matches);
+    $builders = \array_values(\array_filter([...$matches[1], ...$matches[2], ...$matches[3]]));
+    \preg_match_all('~(\$\w+)\s*=\s*(?:clone\s+)?\$[\w>()-]*?->\s*getConditionBuilder\(\)\s*;~', $source, $matches);
+    \array_push($builders, ...$matches[1]);
+    \preg_match_all('~(\$\w+)\s*=\s*clone\s+(\$\w+)\s*;~', $source, $matches, \PREG_SET_ORDER);
+    foreach ($matches as $match) {
+        if (\in_array($match[2], $builders, true)) {
+            $builders[] = $match[1];
+        }
+    }
+    $lists = placeholderLists($tokens);
+    // DOMXPath::query() takes an XPath expression, not SQL
+    \preg_match_all('~\bDOMXPath\s+(\$\w+)|(\$\w+)\s*=\s*new\s+\\\\?DOMXPath\b~', $source, $matches);
+    $xpathVariables = \array_filter([...$matches[1], ...$matches[2]]);
+
+    $concatenated = [];
+    foreach ($tokens as $i => $token) {
+        if (!\is_array($token) || $token[0] !== \T_VARIABLE) {
+            continue;
+        }
+        $operator = $tokens[$i + 1] ?? null;
+        if (\is_array($operator) && $operator[0] === \T_CONCAT_EQUAL) {
+            $concatenated[$token[1]] = true;
+        } elseif ($operator === '=' && joinsValue(expressionTokens($tokens, $i + 2), $builders, $lists)) {
+            $concatenated[$token[1]] = true;
+        }
+    }
+
+    $messages = [];
+    foreach ($tokens as $i => $token) {
+        if (!\is_array($token) || !\in_array($token[0], [\T_OBJECT_OPERATOR, \T_NULLSAFE_OBJECT_OPERATOR], true)) {
+            continue;
+        }
+        $method = $tokens[$i + 1] ?? null;
+        if (
+            !\is_array($method) || !\in_array($method[1], ['query', 'prepare', 'prepareStatement', 'prepareUnmanaged'], true)
+            || ($tokens[$i + 2] ?? null) !== '('
+        ) {
+            continue;
+        }
+        $receiver = \is_array($tokens[$i - 1] ?? null) ? $tokens[$i - 1][1] : '';
+        if ($method[1] === 'query' && \in_array($receiver, $xpathVariables, true)) {
+            continue;
+        }
+        $argument = expressionTokens($tokens, $i + 3);
+        $first = $argument[0] ?? null;
+        // query() and prepare() are common method names: only the database, an SQL literal or $sql count
+        if (!(\is_array($first) && $first[1] === '$sql') && !preparesSql($tokens, $i, $i + 3)) {
+            continue;
+        }
+        if (joinsValue($argument, $builders, $lists)) {
+            $messages[] = "->{$method[1]}() with inline string concatenation, use ->prepare() with a literal SQL string and ? placeholders";
+        } elseif (\is_array($first) && isset($concatenated[$first[1]])) {
+            $messages[] = "->{$method[1]}({$first[1]}) where {$first[1]} is built by concatenation, use ->prepare() with a literal SQL string and ? placeholders";
+        }
+    }
+
+    return $messages;
+}
+
+/**
+ * Tells whether a prepare() call is one of the database: by its receiver or by an SQL literal as argument.
+ *
+ * @param list<mixed> $tokens
+ */
+function preparesSql(array $tokens, int $operator, ?int $argument): bool
+{
+    $before = '';
+    for ($i = $operator - 1; $i >= 0 && $i >= $operator - 8; $i--) {
+        $text = \is_array($tokens[$i]) ? $tokens[$i][1] : $tokens[$i];
+        $before = $text . $before;
+    }
+    if (\preg_match('~(?:getDB\(\)|getDatabase\(\)|(?:\$|->|::)\w*(?:db|DB|Db|database|Database|pdo|PDO|connection|Connection|dbh|dbObj))\s*$~', $before)) {
+        return true;
+    }
+    if ($argument === null) {
+        return false;
+    }
+    // the literal starts in the first token, or in the next one after a `"` or a heredoc start
+    $literal = '';
+    for ($i = $argument; $i < $argument + 2; $i++) {
+        $token = $tokens[$i] ?? '';
+        $text = \is_array($token) ? $token[1] : $token;
+        $literal .= \is_array($token) && $token[0] === \T_START_HEREDOC ? '' : $text;
+    }
+
+    return \preg_match('~^[\x22\x27]?[\s(]*(?:SELECT|INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|SHOW|TRUNCATE)\b~i', $literal) === 1;
+}
 
 /** @var array<string, list<string>> $findings relative file => rules */
 $findings = [];
@@ -207,24 +471,8 @@ foreach (files(['files', 'files_wcf'], ['.php']) as $relative => $path) {
 
     // SQL built by concatenation instead of `?` placeholders: same risk as classic SQL injection, whether or not the
     // value comes from user input
-    \preg_match_all('~\$(\w+)\s*(?:\.=|=\s*(?:\$\1\s*)?\.)~', $source, $concatMatches);
-    $concatenatedVars = \array_unique($concatMatches[1]);
-    // DOMXPath::query() takes an XPath expression, not SQL
-    \preg_match_all('~\bDOMXPath\s+\$(\w+)|\$(\w+)\s*=\s*new\s+\\\\?DOMXPath\b~', $source, $xpathMatches);
-    $xpathVars = \array_filter([...$xpathMatches[1], ...$xpathMatches[2]]);
-    \preg_match_all('~(?:\$(\w+))?->(query|prepare|prepareStatement|prepareUnmanaged)\s*\(\s*([^)]*)~', $source, $sqlCalls, \PREG_SET_ORDER);
-    foreach ($sqlCalls as $call) {
-        [, $receiver, $method, $argument] = $call;
-        if ($method === 'query' && \in_array($receiver, $xpathVars, true)) {
-            continue;
-        }
-        if (\str_contains($argument, '.')) {
-            $report($relative, 'sql-concat', "->{$method}() with inline string concatenation, use ->prepare() with a literal SQL string and ? placeholders");
-            continue;
-        }
-        if (\preg_match('~^\$(\w+)~', \trim($argument), $variable) && \in_array($variable[1], $concatenatedVars, true)) {
-            $report($relative, 'sql-concat', "->{$method}(\${$variable[1]}) where \${$variable[1]} is built by concatenation, use ->prepare() with a literal SQL string and ? placeholders");
-        }
+    foreach (sqlConcatenations($source) as $message) {
+        $report($relative, 'sql-concat', $message);
     }
 
     // rows are reloaded through core/grid-views/rows with the grid view parameters of the client: a grid view that takes
@@ -357,7 +605,7 @@ foreach (files(['files', 'files_wcf', 'tests'], ['.php']) as $relative => $path)
         $isArray = $argument !== null && ($tokens[$argument] === '[' || (\is_array($tokens[$argument])
             && (\in_array($tokens[$argument][0], [\T_ARRAY], true) || \str_starts_with(\ltrim($tokens[$argument][1], '\\'), 'array_'))
             && $after !== null && $tokens[$after] === '('));
-        if ($isArray) {
+        if ($isArray || !preparesSql($tokens, $i, $argument)) {
             continue;
         }
         $isSqlVariable = $argument !== null && \is_array($tokens[$argument]) && $tokens[$argument][0] === \T_VARIABLE
