@@ -13,6 +13,8 @@
  *    form fields with a label (`<label for>`, an enclosing `<label>`, `aria-label`, `aria-labelledby` or `title`;
  *    fields with a dynamic id are labelled by the including template)
  *  - a template listener of the admin environment includes only templates that are in acptemplates/
+ *  - a template listener that is imported names an event its template still has; checked for templates of this plugin and
+ *    of the required and optional plugins next to it (a template of the core is not known here)
  *
  * Usage: php tests/lint/check-templates.php
  */
@@ -130,7 +132,55 @@ foreach (xml(ROOT . '/templateListener.xml')?->query('//w:templatelistener') ?: 
     }
 }
 
+// an imported listener whose event the template no longer has is skipped by the core without a message: the output is gone
+// (cbs.league: the participants of a league were never shown)
+foreach (xml(ROOT . '/templateListener.xml')?->query('//w:import/w:templatelistener') ?: [] as $listener) {
+    if (!$listener instanceof \DOMElement) {
+        continue;
+    }
+    $value = static fn (string $tag): string => \trim((string)$listener->getElementsByTagName($tag)->item(0)?->textContent);
+    $folder = $value('environment') === 'admin' ? 'acptemplates' : 'templates';
+    foreach (\preg_split('~\s*,\s*~', $value('templatename')) ?: [] as $template) {
+        $events = templateEvents($folder, $template);
+        if ($events !== null && !\in_array($value('eventname'), $events, true)) {
+            $errors[] = "templateListener.xml: the listener \"{$listener->getAttribute('name')}\" waits for the event {$value('eventname')}, which the template {$template} does not have; it is never executed";
+        }
+    }
+}
+
 finish($errors);
+
+/**
+ * Returns the names of the events of a template of this plugin or of a required or optional plugin next to it, null if
+ * the template is in none of them or has an event with a dynamic name.
+ *
+ * @return list<string>|null
+ */
+function templateEvents(string $folder, string $template): ?array
+{
+    $directories = [ROOT];
+    foreach (xml(ROOT . '/package.xml')?->query('//w:requiredpackage|//w:optionalpackage') ?: [] as $package) {
+        $directories[] = ROOT . '/../' . \trim($package->textContent);
+    }
+
+    $events = null;
+    foreach ($directories as $directory) {
+        $file = "{$directory}/{$folder}/{$template}.tpl";
+        if (!\is_file($file)) {
+            continue;
+        }
+        $source = (string)\preg_replace('~\{\*.*?\*\}~s', '', (string)\file_get_contents($file));
+        \preg_match_all('~\{event\s+name=([\'"]?)([^\'"\s}]+)\1~', $source, $matches);
+        foreach ($matches[2] as $name) {
+            if (\str_contains($name, '$')) {
+                return null;
+            }
+        }
+        $events = [...($events ?? []), ...$matches[2]];
+    }
+
+    return $events;
+}
 
 /**
  * Tells whether a form field has an accessible label.
